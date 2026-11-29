@@ -260,51 +260,72 @@ detailObs.observe(document.body, { childList: true, subtree: true });
 }
 // 2. Product Grid / Homepage Cards: Hover Image Swap
 var enhanceCardHoverImages = function () {
-var cards = Array.from(document.querySelectorAll('.item-card, .product-card, .card'));
-var codeToCards = {};
-cards.forEach(function (card) {
-if (card.dataset.psaHoverBound === '1') return;
-var skuEl = card.querySelector('[data-item-code]');
-var code = skuEl ? skuEl.getAttribute('data-item-code') : null;
-if (!code) {
-var m = (card.textContent || '').match(/SKU:\s*([A-Za-z0-9._-]+)/i);
-if (m) code = m.at(1);
-}
-if (!code) return;
-card.dataset.psaHoverBound = '1';
-if (!codeToCards[code]) codeToCards[code] = [];
-codeToCards[code].push(card);
-});
-var codes = Object.keys(codeToCards);
-if (!codes.length) return;
-frappe.call({
-method: 'promo_theme.api.get_listing_secondary_images',
-args: { item_codes: JSON.stringify(codes) },
-callback: function (r) {
-var map = (r && r.message) || {};
-Object.keys(map).forEach(function (code) {
-var secondSrc = map[code];
-if (!secondSrc || typeof secondSrc !== 'string' || !codeToCards[code]) return;
-var pre = new Image();
-pre.src = secondSrc;
-codeToCards[code].forEach(function (card) {
-var img = card.querySelector('img');
-if (!img) return;
-var origSrc = img.getAttribute('src');
-if (!origSrc || origSrc === secondSrc) return;
-img.dataset.psaOrigSrc = origSrc;
-img.dataset.psaHoverSrc = secondSrc;
-card.addEventListener('mouseenter', function () {
-img.src = secondSrc;
-});
-card.addEventListener('mouseleave', function () {
-img.src = img.dataset.psaOrigSrc;
-});
-});
-});
-}
-});
+  var cards = Array.from(document.querySelectorAll('.item-card, .product-card, .card'));
+  var codeToCards = {};
+
+  cards.forEach(function (card) {
+    if (card.dataset.psaHoverBound === '1') return;
+    var skuEl = card.querySelector('[data-item-code]');
+    var code = skuEl ? skuEl.getAttribute('data-item-code') : null;
+    if (!code) {
+      var m = (card.textContent || '').match(/SKU:\s*([A-Za-z0-9._-]+)/i);
+      if (m) code = m.at(1);
+    }
+    if (!code) return;
+
+    card.dataset.psaHoverBound = '1';
+    if (!codeToCards[code]) codeToCards[code] = [];
+    codeToCards[code].push(card);
+  });
+
+  var codes = Object.keys(codeToCards);
+  if (!codes.length) return;
+
+  frappe.call({
+    method: 'promo_theme.api.get_listing_secondary_images',
+    args: { item_codes: JSON.stringify(codes) },
+    callback: function (r) {
+      var map = (r && r.message) || {};
+      Object.keys(map).forEach(function (code) {
+        var secondSrc = map[code];
+        if (!secondSrc || typeof secondSrc !== 'string' || !codeToCards[code]) return;
+
+        var pre = new Image();
+        pre.onload = function () {
+          codeToCards[code].forEach(function (card) {
+            var img = card.querySelector('img');
+            if (!img) return;
+            var origSrc = img.getAttribute('src');
+            if (!origSrc || origSrc === secondSrc) return;
+
+            var origSrcset = img.getAttribute('srcset') || '';
+            img.style.setProperty('pointer-events', 'auto', 'important');
+            img.style.setProperty('opacity', '1', 'important');
+            img.style.setProperty('visibility', 'visible', 'important');
+
+            img.onerror = function () {
+              img.src = origSrc;
+              if (origSrcset) img.setAttribute('srcset', origSrcset);
+            };
+
+            card.addEventListener('mouseenter', function () {
+              if (origSrcset) img.removeAttribute('srcset');
+              img.src = secondSrc;
+              img.style.setProperty('opacity', '1', 'important');
+            });
+            card.addEventListener('mouseleave', function () {
+              img.src = origSrc;
+              if (origSrcset) img.setAttribute('srcset', origSrcset);
+              img.style.setProperty('opacity', '1', 'important');
+            });
+          });
+        };
+        pre.src = secondSrc;
+      });
+    }
+  });
 };
+
 enhanceCardHoverImages();
 setTimeout(enhanceCardHoverImages, 700);
 setTimeout(enhanceCardHoverImages, 1600);
