@@ -111,6 +111,10 @@ def get_bulk_pricing_tiers(route=None):
 
 @frappe.whitelist(allow_guest=True)
 def get_quote_captcha():
+    if getattr(frappe.local, "response", None) is not None:
+        frappe.local.response.setdefault("headers", {})
+        frappe.local.response["headers"]["Access-Control-Allow-Origin"] = "*"
+
     import random
     import uuid
 
@@ -2073,3 +2077,135 @@ def extend_bootinfo(bootinfo):
     for app in bootinfo.get("app_data") or []:
         if app.get("app_name") in ("erpnext", "frappe", "promo_theme"):
             app["app_logo_url"] = custom_logo
+
+
+@frappe.whitelist(allow_guest=True)
+def register_a1its_merchant(
+    full_name,
+    email,
+    phone="",
+    business_name="",
+    store_type="B2B & B2C Storefront",
+    website_url="",
+    challenge_token="",
+    challenge_answer="",
+):
+    """Capture merchant onboarding registrations from a1its.net into ERPNext Lead & Frappe CRM."""
+    if getattr(frappe.local, "response", None) is not None:
+        frappe.local.response.setdefault("headers", {})
+        frappe.local.response["headers"]["Access-Control-Allow-Origin"] = "*"
+
+    if (website_url or "").strip():
+        frappe.throw("Spam submission detected.")
+
+    tok = (challenge_token or "").strip()
+    ans = (challenge_answer or "").strip()
+    expected = frappe.cache().get_value(f"psa_qtn_cap:{tok}") if tok else None
+    if not expected or str(expected) != ans:
+        frappe.throw("Verification failed. Please solve the security number check.")
+    frappe.cache().delete_value(f"psa_qtn_cap:{tok}")
+
+    full_name = (full_name or "").strip()
+    email = (email or "").strip()
+    phone = (phone or "").strip()
+    business_name = (business_name or "").strip()
+    store_type = (store_type or "B2B & B2C Storefront").strip()
+
+    if not full_name or not email:
+        frappe.throw("Please enter your full name and work email address.")
+
+    ip = getattr(frappe.local, "request_ip", None) or "unknown"
+    rl_key = f"a1its_reg_rl:{ip}:{email.lower()}"
+    hits = int(frappe.cache().get_value(rl_key) or 0)
+    if hits >= 4:
+        frappe.throw("Too many registration attempts. Please try again in a few minutes.")
+    frappe.cache().set_value(rl_key, hits + 1, expires_in_sec=600)
+
+    orig_user = frappe.session.user
+    try:
+        frappe.set_user("Administrator")
+        f_name, _, l_name = full_name.partition(" ")
+
+        lead_name = frappe.db.get_value("Lead", {"email_id": email}, "name")
+        if not lead_name:
+            lead = frappe.get_doc({
+                "doctype": "Lead",
+                "first_name": f_name or full_name,
+                "last_name": l_name,
+                "lead_name": full_name,
+                "email_id": email,
+                "mobile_no": phone,
+                "company_name": business_name,
+            })
+            lead.flags.ignore_permissions = True
+            lead.insert()
+            lead_name = lead.name
+        else:
+            frappe.db.set_value("Lead", lead_name, {
+                "first_name": f_name or full_name,
+                "last_name": l_name,
+                "lead_name": full_name,
+                "mobile_no": phone,
+                "company_name": business_name,
+            })
+
+        crm_lead_name = None
+        if frappe.db.exists("DocType", "CRM Lead"):
+            crm_lead_name = frappe.db.get_value("CRM Lead", {"email": email}, "name")
+            if not crm_lead_name:
+                sync_erpnext_lead_to_frappe_crm(lead_name)
+                crm_lead_name = frappe.db.get_value("CRM Lead", {"email": email}, "name")
+
+        note_html = (
+            f"<b>A1ITS Merchant Onboarding Registration:</b><br>"
+            f"Business: {frappe.utils.escape_html(business_name or '-')}<br>"
+            f"Store Model: {frappe.utils.escape_html(store_type)}<br>"
+            f"Phone / WhatsApp: {frappe.utils.escape_html(phone or '-')}"
+        )
+        frappe.get_doc({
+            "doctype": "Comment",
+            "comment_type": "Comment",
+            "reference_doctype": "Lead",
+            "reference_name": lead_name,
+            "content": note_html,
+        }).insert(ignore_permissions=True)
+
+        if crm_lead_name:
+            frappe.get_doc({
+                "doctype": "Comment",
+                "comment_type": "Comment",
+                "reference_doctype": "CRM Lead",
+                "reference_name": crm_lead_name,
+                "content": note_html,
+            }).insert(ignore_permissions=True)
+
+        sales_email = (
+            frappe.db.get_value("Email Account", {"default_outgoing": 1, "enable_outgoing": 1}, "email_id")
+            or "sales@a1its.net"
+        )
+        try:
+            frappe.sendmail(
+                recipients=[sales_email],
+                delayed=True,
+                subject=f"New A1ITS Store Registration: {business_name or full_name}",
+                message=f"""
+                <div style="font-family:Arial,sans-serif;color:#1e293b;max-width:600px;">
+                  <h2 style="color:#0f766e;">New A1ITS e-Commerce Merchant Registration</h2>
+                  <p><strong>Name:</strong> {frappe.utils.escape_html(full_name)}<br>
+                  <strong>Business:</strong> {frappe.utils.escape_html(business_name or '-')}<br>
+                  <strong>Email:</strong> {frappe.utils.escape_html(email)}<br>
+                  <strong>Phone / WhatsApp:</strong> {frappe.utils.escape_html(phone or '-')}<br>
+                  <strong>Store Type:</strong> {frappe.utils.escape_html(store_type)}</p>
+                </div>
+                """,
+            )
+        except Exception:
+            frappe.log_error(frappe.get_traceback(), "A1ITS Merchant Registration Email Failed")
+
+        frappe.db.commit()
+        return {
+            "status": "success",
+            "reference": crm_lead_name or lead_name,
+        }
+    finally:
+        frappe.set_user(orig_user)
