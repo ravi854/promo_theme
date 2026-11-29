@@ -2209,3 +2209,79 @@ def register_a1its_merchant(
         }
     finally:
         frappe.set_user(orig_user)
+
+
+@frappe.whitelist(allow_guest=True)
+def get_related_products(route, limit=4):
+    """Return related published Website Items in the same Item Group (with fallback to other published items)."""
+    clean_route = (route or "").strip().lstrip("/")
+    limit = min(int(limit or 4), 8)
+
+    current = frappe.db.get_value(
+        "Website Item",
+        {"route": clean_route, "published": 1},
+        ["name", "item_code", "item_group"],
+        as_dict=True,
+    ) if clean_route else None
+
+    exclude_codes = ["COD-DELIVERY"]
+    if current and current.item_code:
+        exclude_codes.append(current.item_code)
+
+    items = []
+    if current and current.item_group:
+        items = frappe.get_all(
+            "Website Item",
+            filters={
+                "published": 1,
+                "item_group": current.item_group,
+                "item_code": ["not in", exclude_codes],
+            },
+            fields=["name", "item_code", "web_item_name", "item_name", "route", "website_image", "slideshow"],
+            order_by="modified desc",
+            limit_page_length=limit,
+        )
+
+    if len(items) < limit:
+        seen_codes = set(exclude_codes) | {i.item_code for i in items}
+        more = frappe.get_all(
+            "Website Item",
+            filters={
+                "published": 1,
+                "item_code": ["not in", list(seen_codes)],
+            },
+            fields=["name", "item_code", "web_item_name", "item_name", "route", "website_image", "slideshow"],
+            order_by="modified desc",
+            limit_page_length=limit - len(items),
+        )
+        items.extend(more)
+
+    price_list = (
+        frappe.db.get_single_value("Webshop Settings", "price_list")
+        or frappe.db.get_single_value("Selling Settings", "selling_price_list")
+        or "Standard Selling"
+    )
+    prices = dict(
+        frappe.get_all(
+            "Item Price",
+            filters={"price_list": price_list, "selling": 1},
+            fields=["item_code", "price_list_rate"],
+            as_list=True,
+        )
+    )
+
+    out = []
+    for wi in items:
+        imgs = _collect_item_images(wi)
+        rate = float(prices.get(wi.item_code) or 0.0)
+        out.append({
+            "item_code": wi.item_code,
+            "title": wi.web_item_name or wi.item_name or wi.item_code,
+            "route": "/" + (wi.route or "").lstrip("/"),
+            "image": imgs[0] if imgs else "",
+            "hover_image": imgs[1] if len(imgs) >= 2 else "",
+            "price": rate,
+            "formatted_price": frappe.utils.fmt_money(rate, currency="ZAR") if rate > 0 else "",
+        })
+
+    return out
