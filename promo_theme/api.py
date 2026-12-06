@@ -2303,7 +2303,7 @@ def get_related_products(route, limit=4):
 
 
 def _create_or_get_crm_deal_for_so(doc, default_owner=None):
-    """Create a CRM Deal in Frappe CRM (/crm) for a submitted Sales Order and return its name."""
+    """Create a CRM Deal in Frappe CRM (/crm) with Email, Phone/Mobile, Contacts, and CRM Products."""
     if not frappe.db.exists("DocType", "CRM Deal"):
         return None
 
@@ -2321,8 +2321,48 @@ def _create_or_get_crm_deal_for_so(doc, default_owner=None):
             org_doc.insert()
             org_name = org_doc.name
 
+    # Resolve best available contact name, email, and phone/mobile from SO -> Contact -> Address -> Customer
+    contact_person = getattr(doc, "contact_person", None) or ""
+    contact_display = (getattr(doc, "contact_display", None) or "").strip()
+    contact_email = (getattr(doc, "contact_email", None) or "").strip()
+    contact_phone = (getattr(doc, "contact_mobile", None) or getattr(doc, "contact_phone", None) or "").strip()
+
+    if contact_person and frappe.db.exists("Contact", contact_person):
+        c_info = frappe.db.get_value(
+            "Contact",
+            contact_person,
+            ["first_name", "last_name", "email_id", "mobile_no", "phone"],
+            as_dict=True,
+        ) or {}
+        if not contact_display:
+            contact_display = f"{c_info.get('first_name') or ''} {c_info.get('last_name') or ''}".strip()
+        if not contact_email:
+            contact_email = (c_info.get("email_id") or "").strip()
+        if not contact_phone:
+            contact_phone = (c_info.get("mobile_no") or c_info.get("phone") or "").strip()
+
+    for addr_field in ("shipping_address_name", "customer_address"):
+        addr_name = getattr(doc, addr_field, None)
+        if addr_name and frappe.db.exists("Address", addr_name) and (not contact_email or not contact_phone):
+            a_info = frappe.db.get_value("Address", addr_name, ["email_id", "phone"], as_dict=True) or {}
+            if not contact_email:
+                contact_email = (a_info.get("email_id") or "").strip()
+            if not contact_phone:
+                contact_phone = (a_info.get("phone") or "").strip()
+
+    if getattr(doc, "customer", None) and frappe.db.exists("Customer", doc.customer) and (not contact_email or not contact_phone):
+        cust_info = frappe.db.get_value("Customer", doc.customer, ["email_id", "mobile_no"], as_dict=True) or {}
+        if not contact_email:
+            contact_email = (cust_info.get("email_id") or "").strip()
+        if not contact_phone:
+            contact_phone = (cust_info.get("mobile_no") or "").strip()
+
+    person_full = contact_display or org_label
+    name_parts = person_full.split()
+    first_name = name_parts[0] if name_parts else person_full
+    last_name = " ".join(name_parts[1:]) if len(name_parts) > 1 else ""
+
     lead_name = None
-    contact_email = getattr(doc, "contact_email", None) or ""
     if contact_email and frappe.db.exists("DocType", "CRM Lead"):
         lead_name = frappe.db.get_value("CRM Lead", {"email": contact_email}, "name")
 
@@ -2334,16 +2374,78 @@ def _create_or_get_crm_deal_for_so(doc, default_owner=None):
         "doctype": "CRM Deal",
         "organization": org_name,
         "organization_name": org_label,
+        "erpnext_customer": getattr(doc, "customer", None) or "",
         "status": deal_status,
         "deal_value": float(doc.grand_total or 0),
+        "expected_deal_value": float(doc.grand_total or 0),
+        "total": float(doc.grand_total or 0),
+        "net_total": float(doc.net_total or doc.total or 0),
         "currency": doc.currency or "ZAR",
+        "first_name": first_name,
+        "last_name": last_name,
+        "lead_name": person_full,
         "email": contact_email,
-        "mobile_no": getattr(doc, "contact_mobile", None) or "",
+        "mobile_no": contact_phone,
+        "phone": contact_phone,
+        "contact": contact_person if (contact_person and frappe.db.exists("Contact", contact_person)) else None,
         "lead": lead_name,
     }
-    # Leave deal_owner unassigned on auto-created storefront deals so Frappe CRM does not emit a duplicate "Administrator assigned" notification
 
     deal = frappe.get_doc(deal_data)
+
+    # Populate CRM Contacts child table so Contact tab shows email & phone
+    if contact_person or contact_email or contact_phone:
+        deal.append("contacts", {
+            "contact": contact_person if (contact_person and frappe.db.exists("Contact", contact_person)) else None,
+            "full_name": person_full,
+            "email": contact_email,
+            "mobile_no": contact_phone,
+            "phone": contact_phone,
+            "is_primary": 1,
+        })
+
+    # Populate CRM Products child table so Data / Products section & list view show ordered items
+    has_crm_product_dt = frappe.db.exists("DocType", "CRM Product")
+    crm_prod_meta = frappe.get_meta("CRM Product") if has_crm_product_dt else None
+    for item in (doc.items or []):
+        prod_code = None
+        if has_crm_product_dt:
+            if frappe.db.exists("CRM Product", item.item_code):
+                prod_code = item.item_code
+            else:
+                prod_code = frappe.db.get_value("CRM Product", {"product_code": item.item_code}, "name")
+            if not prod_code:
+                p_doc_data = {"doctype": "CRM Product"}
+                if crm_prod_meta.has_field("product_code"):
+                    p_doc_data["product_code"] = item.item_code
+                if crm_prod_meta.has_field("product_name"):
+                    p_doc_data["product_name"] = item.item_name or item.item_code
+                if crm_prod_meta.has_field("rate"):
+                    p_doc_data["rate"] = float(item.rate or 0)
+                if crm_prod_meta.has_field("currency"):
+                    p_doc_data["currency"] = doc.currency or "ZAR"
+                try:
+                    p_doc = frappe.get_doc(p_doc_data)
+                    p_doc.flags.ignore_permissions = True
+                    p_doc.insert()
+                    prod_code = p_doc.name
+                except Exception:
+                    prod_code = None
+
+        qty_val = float(item.qty or 1)
+        rate_val = float(item.rate or 0)
+        amt_val = float(item.amount or (qty_val * rate_val))
+        deal.append("products", {
+            "product_code": prod_code,
+            "product_name": item.item_name or item.item_code,
+            "qty": qty_val,
+            "rate": rate_val,
+            "discount_percentage": float(getattr(item, "discount_percentage", 0) or 0),
+            "discount_amount": float(getattr(item, "discount_amount", 0) or 0),
+            "amount": amt_val,
+            "net_amount": float(getattr(item, "net_amount", amt_val) or amt_val),
+        })
+
     deal.flags.ignore_permissions = True
     deal.insert()
 
@@ -2361,6 +2463,7 @@ def _create_or_get_crm_deal_for_so(doc, default_owner=None):
         "reference_name": deal.name,
         "content": (
             f"<b>Sales Order:</b> <a href='{frappe.utils.get_url_to_form('Sales Order', doc.name)}'>{frappe.utils.escape_html(doc.name)}</a><br>"
+            f"<b>Customer:</b> {frappe.utils.escape_html(person_full)} ({frappe.utils.escape_html(contact_email)} | {frappe.utils.escape_html(contact_phone)})<br>"
             f"<b>Total (incl. VAT):</b> {total_fmt}<br><br>"
             f"<b>Items Ordered:</b><br>{items_summary}"
         ),
@@ -2464,3 +2567,23 @@ def notify_sales_users_on_web_order(doc, method=None):
             )
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Storefront Sales Order Notification Failed")
+
+
+def inject_crm_live_script(response=None):
+    """Append crm_live_notify.js to /crm HTML responses without modifying apps/crm."""
+    try:
+        req = getattr(frappe.local, "request", None)
+        if not req or not response:
+            return
+        if not (req.path or "").startswith("/crm"):
+            return
+        ct = response.headers.get("Content-Type", "")
+        if "text/html" not in ct:
+            return
+        html = response.get_data(as_text=True)
+        tag = '<script src="/assets/promo_theme/js/crm_live_notify.js?v=2"></script>'
+        if "</body>" in html and "crm_live_notify.js" not in html:
+            html = html.replace("</body>", f"{tag}\n</body>", 1)
+            response.set_data(html)
+    except Exception:
+        pass

@@ -414,3 +414,5 @@ doc_events = {
 
 app_include_js = ["/assets/promo_theme/js/promo_desk_logo.js?v=4"]
 extend_bootinfo = "promo_theme.api.extend_bootinfo"
+
+after_request = ["promo_theme.api.inject_crm_live_script"]
