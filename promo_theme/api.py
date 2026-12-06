@@ -2597,7 +2597,7 @@ def inject_crm_live_script(response=None):
         if "text/html" not in ct:
             return
         html = response.get_data(as_text=True)
-        tag = '<script src="/assets/promo_theme/js/crm_live_notify.js?v=6"></script>'
+        tag = '<script src="/assets/promo_theme/js/crm_live_notify.js?v=7"></script>'
         if "</body>" in html and "crm_live_notify.js" not in html:
             html = html.replace("</body>", f"{tag}\n</body>", 1)
             response.set_data(html)

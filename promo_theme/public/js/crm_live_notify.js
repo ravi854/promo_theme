@@ -38,20 +38,55 @@
     } catch (e) {}
   };
 
+  function setPillState(pill, active) {
+    pill.style.transition = 'all 0.25s ease';
+    if (active) {
+      pill.textContent = '🔔';
+      pill.title = 'Order alert sound active (click to test chime)';
+      pill.style.width = '32px';
+      pill.style.height = '32px';
+      pill.style.padding = '0';
+      pill.style.display = 'flex';
+      pill.style.alignItems = 'center';
+      pill.style.justifyContent = 'center';
+      pill.style.fontSize = '14px';
+      pill.style.opacity = '0.78';
+    } else {
+      pill.textContent = '🔔 Alert Sound';
+      pill.title = 'Click once to test & unlock order alert sound';
+      pill.style.width = 'auto';
+      pill.style.height = 'auto';
+      pill.style.padding = '6px 12px';
+      pill.style.display = 'inline-flex';
+      pill.style.alignItems = 'center';
+      pill.style.justifyContent = 'center';
+      pill.style.fontSize = '12px';
+      pill.style.opacity = '1';
+    }
+  }
+
   function ensureSoundTestPill() {
     if (document.getElementById('psa-crm-sound-pill')) return;
     var pill = document.createElement('button');
     pill.id = 'psa-crm-sound-pill';
     pill.type = 'button';
-    pill.title = 'Click once to test & unlock order alert sound';
+    pill.style.cssText = 'position:fixed;bottom:14px;right:14px;z-index:9999;background:#0f766e;color:#fff;border:none;border-radius:999px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.15);cursor:pointer;';
+
     var savedOn = false;
     try { savedOn = localStorage.getItem(LS_SOUND) === '1'; } catch (e) {}
-    pill.textContent = savedOn ? '🔔 Sound Active' : '🔔 Alert Sound';
-    pill.style.cssText = 'position:fixed;bottom:14px;right:14px;z-index:9999;background:#0f766e;color:#fff;border:none;border-radius:999px;padding:6px 12px;font-size:12px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.15);cursor:pointer;';
+    setPillState(pill, savedOn);
+
+    pill.addEventListener('mouseenter', function () { pill.style.opacity = '1'; });
+    pill.addEventListener('mouseleave', function () {
+      var isOn = false;
+      try { isOn = localStorage.getItem(LS_SOUND) === '1'; } catch (e) {}
+      if (isOn) pill.style.opacity = '0.78';
+    });
+
     pill.addEventListener('click', function () {
       try { localStorage.setItem(LS_SOUND, '1'); } catch (e) {}
       window.playCrmChime();
-      pill.textContent = '🔔 Sound Active';
+      setPillState(pill, true);
     });
     document.body.appendChild(pill);
   }
