@@ -11,6 +11,7 @@ web_include_js = [
     "/assets/promo_theme/js/promo_store.js?v=20",
     "/assets/promo_theme/js/promo_gallery.js?v=12",
     "/assets/promo_theme/js/promo_related.js?v=1",
+    "/assets/promo_theme/js/crm_live_notify.js?v=1",
     "/assets/promo_theme/js/promo_swatches.js?v=4",
     "/assets/promo_theme/js/promo_branding.js?v=15",
     "/assets/promo_theme/js/variant_swatches.js?v=8",
@@ -397,7 +398,10 @@ fixtures = [
 
 doc_events = {
     "Sales Order": {
-        "on_submit": "promo_theme.api.auto_create_material_request_for_so",
+        "on_submit": [
+            "promo_theme.api.notify_sales_users_on_web_order",
+            "promo_theme.api.auto_create_material_request_for_so",
+        ],
     },
     "Item": {
         "after_insert": "promo_theme.api.auto_publish_item_on_insert",

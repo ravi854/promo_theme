@@ -1009,6 +1009,21 @@ def _process_guest_checkout_as_admin(
         addr.flags.ignore_permissions = True
         addr.insert()
 
+        if contact_name and customer_name:
+            if not frappe.db.exists(
+                "Dynamic Link",
+                {
+                    "parenttype": "Contact",
+                    "parent": contact_name,
+                    "link_doctype": "Customer",
+                    "link_name": customer_name,
+                },
+            ):
+                c_doc = frappe.get_doc("Contact", contact_name)
+                c_doc.append("links", {"link_doctype": "Customer", "link_name": customer_name})
+                c_doc.flags.ignore_permissions = True
+                c_doc.save()
+
         doc.quotation_to = "Customer"
         doc.party_name = customer_name
         doc.customer_name = customer_label
@@ -2285,3 +2300,167 @@ def get_related_products(route, limit=4):
         })
 
     return out
+
+
+def _create_or_get_crm_deal_for_so(doc, default_owner=None):
+    """Create a CRM Deal in Frappe CRM (/crm) for a submitted Sales Order and return its name."""
+    if not frappe.db.exists("DocType", "CRM Deal"):
+        return None
+
+    org_label = (doc.customer_name or doc.customer or "Online Customer").strip()
+    org_name = None
+    if frappe.db.exists("DocType", "CRM Organization"):
+        org_name = frappe.db.get_value("CRM Organization", {"organization_name": org_label}, "name")
+        if not org_name:
+            org_doc = frappe.get_doc({
+                "doctype": "CRM Organization",
+                "organization_name": org_label,
+                "currency": doc.currency or "ZAR",
+            })
+            org_doc.flags.ignore_permissions = True
+            org_doc.insert()
+            org_name = org_doc.name
+
+    lead_name = None
+    contact_email = getattr(doc, "contact_email", None) or ""
+    if contact_email and frappe.db.exists("DocType", "CRM Lead"):
+        lead_name = frappe.db.get_value("CRM Lead", {"email": contact_email}, "name")
+
+    deal_status = "Won" if frappe.db.exists("CRM Deal Status", "Won") else (
+        frappe.db.get_value("CRM Deal Status", {}, "name") or "Qualification"
+    )
+
+    deal_data = {
+        "doctype": "CRM Deal",
+        "organization": org_name,
+        "organization_name": org_label,
+        "status": deal_status,
+        "deal_value": float(doc.grand_total or 0),
+        "currency": doc.currency or "ZAR",
+        "email": contact_email,
+        "mobile_no": getattr(doc, "contact_mobile", None) or "",
+        "lead": lead_name,
+    }
+    # Leave deal_owner unassigned on auto-created storefront deals so Frappe CRM does not emit a duplicate "Administrator assigned" notification
+
+    deal = frappe.get_doc(deal_data)
+    deal.flags.ignore_permissions = True
+    deal.insert()
+
+    # Attach order summary comment inside the CRM Deal timeline
+    items_summary = "<br>".join(
+        f"&bull; {frappe.utils.escape_html(i.item_name or i.item_code)} &times; {int(i.qty or 1)} "
+        f"({frappe.utils.fmt_money(i.amount or 0, currency=doc.currency or 'ZAR')})"
+        for i in (doc.items or [])
+    )
+    total_fmt = frappe.utils.fmt_money(doc.grand_total or 0, currency=doc.currency or "ZAR")
+    frappe.get_doc({
+        "doctype": "Comment",
+        "comment_type": "Comment",
+        "reference_doctype": "CRM Deal",
+        "reference_name": deal.name,
+        "content": (
+            f"<b>Sales Order:</b> <a href='{frappe.utils.get_url_to_form('Sales Order', doc.name)}'>{frappe.utils.escape_html(doc.name)}</a><br>"
+            f"<b>Total (incl. VAT):</b> {total_fmt}<br><br>"
+            f"<b>Items Ordered:</b><br>{items_summary}"
+        ),
+    }).insert(ignore_permissions=True)
+
+    return deal.name
+
+
+def notify_sales_users_on_web_order(doc, method=None):
+    """Create a CRM Deal in Frappe CRM and send Desk + /crm notifications + email to all Sales/CRM Users."""
+    try:
+        sales_roles = ["Sales User", "Sales Manager", "CRM User"]
+        user_emails = frappe.get_all(
+            "Has Role",
+            filters={"role": ["in", sales_roles], "parenttype": "User"},
+            pluck="parent",
+        )
+        enabled_users = frappe.get_all(
+            "User",
+            filters={
+                "name": ["in", list(set(user_emails))],
+                "enabled": 1,
+                "user_type": "System User",
+            },
+            fields=["name", "email"],
+        )
+
+        first_rep = next((u.name for u in enabled_users if u.name != "Administrator"), None)
+        deal_name = _create_or_get_crm_deal_for_so(doc, default_owner=first_rep)
+
+        if not enabled_users:
+            return
+
+        total_fmt = frappe.utils.fmt_money(doc.grand_total or 0, currency=doc.currency or "ZAR")
+        subject = f"New Order {doc.name}: {doc.customer_name} ({total_fmt})"
+        item_lines = "".join(
+            f"<li>{frappe.utils.escape_html(i.item_name or i.item_code)} &times; {int(i.qty or 1)}</li>"
+            for i in (doc.items or [])
+        )
+        body_html = f"""
+        <div style="font-family:Arial,sans-serif;color:#1e293b;max-width:600px;">
+          <h3 style="color:#0f766e;margin-bottom:8px;">New Sales Order Received</h3>
+          <p><strong>Order:</strong> {frappe.utils.escape_html(doc.name)}<br>
+          <strong>Customer:</strong> {frappe.utils.escape_html(doc.customer_name or '')}<br>
+          <strong>Total (incl. VAT):</strong> {total_fmt}</p>
+          <ul style="padding-left:18px;">{item_lines}</ul>
+          <p><a href="{frappe.utils.get_url_to_form('Sales Order', doc.name)}" style="background:#0f766e;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none;display:inline-block;">Open Sales Order</a></p>
+        </div>
+        """
+
+        crm_ref_dt = "CRM Deal" if deal_name else "Sales Order"
+        crm_ref_dn = deal_name or doc.name
+
+        recipients = []
+        for u in enabled_users:
+            # 1. ERPNext Desk (/app) Bell Notification
+            if not frappe.db.exists("Notification Log", {"document_type": "Sales Order", "document_name": doc.name, "for_user": u.name}):
+                frappe.get_doc({
+                    "doctype": "Notification Log",
+                    "subject": subject,
+                    "email_content": body_html,
+                    "for_user": u.name,
+                    "type": "Alert",
+                    "document_type": "Sales Order",
+                    "document_name": doc.name,
+                }).insert(ignore_permissions=True)
+                frappe.publish_realtime("notification", {"type": "alert"}, user=u.name)
+
+            # 2. Frappe CRM (/crm) Bell Notification linked to the CRM Deal
+            if frappe.db.exists("DocType", "CRM Notification"):
+                if not frappe.db.exists(
+                    "CRM Notification",
+                    {"to_user": u.name, "notification_text": subject},
+                ):
+                    crm_notif = frappe.get_doc({
+                        "doctype": "CRM Notification",
+                        "notification_text": subject,
+                        "from_user": "Administrator",
+                        "to_user": u.name,
+                        "type": "Mention",
+                        "read": 0,
+                        "reference_doctype": crm_ref_dt,
+                        "reference_name": crm_ref_dn,
+                        "message": body_html,
+                    })
+                    crm_notif.insert(ignore_permissions=True)
+                    frappe.db.commit()
+                    frappe.publish_realtime("crm_notification", {"to_user": u.name}, user=u.name, after_commit=False)
+
+            if u.email and "@" in u.email and not u.email.endswith("@example.com"):
+                recipients.append(u.email)
+
+        if recipients:
+            frappe.sendmail(
+                recipients=list(set(recipients)),
+                delayed=True,
+                subject=subject,
+                message=body_html,
+                reference_doctype="Sales Order",
+                reference_name=doc.name,
+            )
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "Storefront Sales Order Notification Failed")
