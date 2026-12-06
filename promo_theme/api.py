@@ -1249,8 +1249,34 @@ def _process_guest_checkout_as_admin(
 
 
 @frappe.whitelist(allow_guest=True)
-def guest_safe_update_cart(item_code, qty, additional_notes=None, with_items=False):
+def guest_safe_update_cart(item_code, qty, additional_notes=None, with_items=False, increment=0):
     from webshop.webshop.shopping_cart import cart as webshop_cart
+
+    def _run_update():
+        target_qty = float(qty or 0)
+        if int(frappe.utils.cint(increment)) == 1 and target_qty > 0:
+            try:
+                q_doc = webshop_cart._get_cart_quotation()
+                if q_doc:
+                    existing_qty = sum(float(i.qty or 0) for i in (q_doc.items or []) if i.item_code == item_code)
+                    if existing_qty > 0:
+                        target_qty = existing_qty + target_qty
+            except Exception:
+                pass
+
+        res = webshop_cart.update_cart(
+            item_code=item_code,
+            qty=target_qty,
+            additional_notes=additional_notes,
+            with_items=with_items,
+        )
+        try:
+            updated_q = webshop_cart._get_cart_quotation()
+            if updated_q and isinstance(res, dict):
+                res["total_qty"] = int(sum(float(i.qty or 0) for i in (updated_q.items or [])))
+        except Exception:
+            pass
+        return res
 
     if frappe.session.user == "Guest":
         frappe.flags.ignore_permissions = True
@@ -1263,21 +1289,11 @@ def guest_safe_update_cart(item_code, qty, additional_notes=None, with_items=Fal
 
         webshop_cart.get_shopping_cart_settings = _guest_cart_settings
         try:
-            return webshop_cart.update_cart(
-                item_code=item_code,
-                qty=qty,
-                additional_notes=additional_notes,
-                with_items=with_items,
-            )
+            return _run_update()
         finally:
             webshop_cart.get_shopping_cart_settings = orig_get_settings
 
-    return webshop_cart.update_cart(
-        item_code=item_code,
-        qty=qty,
-        additional_notes=additional_notes,
-        with_items=with_items,
-    )
+    return _run_update()
 
 
 @frappe.whitelist(allow_guest=True)

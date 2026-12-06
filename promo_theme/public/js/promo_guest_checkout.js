@@ -1,8 +1,7 @@
 window._psaGuestCheckoutEnabled = true;
 
 document.addEventListener('click', function (e) {
-  var user = (window.frappe && frappe.session && frappe.session.user) || 'Guest';
-  if (user !== 'Guest' || !window._psaGuestCheckoutEnabled) return;
+  if (!window._psaGuestCheckoutEnabled) return;
   var btn = e.target.closest('.btn-add-to-cart-list, .btn-add-to-cart, .promo-btn-cart');
   if (!btn) return;
   e.preventDefault();
@@ -17,11 +16,11 @@ document.addEventListener('click', function (e) {
   frappe.call({
     type: 'POST',
     method: 'webshop.webshop.shopping_cart.cart.update_cart',
-    args: { item_code: itemCode, qty: qty },
+    args: { item_code: itemCode, qty: qty, increment: 1 },
     callback: function (r) {
       btn.disabled = false;
       if (r && !r.exc) {
-        var count = parseInt(frappe.get_cookie('cart_count') || '1', 10) || 1;
+        var count = (r.message && r.message.total_qty) ? parseInt(r.message.total_qty, 10) : (parseInt(frappe.get_cookie('cart_count') || '1', 10) || 1);
         $('.shopping-cart').removeClass('hidden').css('display', 'inline-flex');
         $('.cart-icon').css('display', 'inline');
         if (!$('#cart-count').length) {
